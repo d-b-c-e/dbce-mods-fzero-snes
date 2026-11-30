@@ -17,6 +17,9 @@ const char *FzeroWheelkitCrtSoftShader(void);
 /* Once per simulated frame: player 1's input word with the wheel applied, and
  * the frame's telemetry and force from WRAM. */
 uint32_t FzeroWheelkitFrame(uint32_t input, const uint8_t *ram);
+/* After the guest step, with the final input it used. */
+void FzeroWheelkitAfterFrame(uint32_t input, const uint8_t *ram);
+void FzeroWheelkitResetForce(void);
 /* Just before the OpenGL buffer swap, with the drawable's size. */
 void FzeroWheelkitPresent(int width, int height);
 /* Before the OpenGL context is destroyed. */
@@ -46,6 +49,8 @@ static inline void FzeroWheelkitStart(const char *c, const char *v) { (void)c; (
 static inline bool FzeroWheelkitWantsGl(void) { return false; }
 static inline const char *FzeroWheelkitCrtSoftShader(void) { return 0; }
 static inline uint32_t FzeroWheelkitFrame(uint32_t input, const uint8_t *ram) { (void)ram; return input; }
+static inline void FzeroWheelkitAfterFrame(uint32_t input, const uint8_t *ram) { (void)input; (void)ram; }
+static inline void FzeroWheelkitResetForce(void) {}
 static inline void FzeroWheelkitPresent(int w, int h) { (void)w; (void)h; }
 static inline void FzeroWheelkitStop(void) {}
 static inline bool FzeroWheelkitSpan(int s[4]) { (void)s; return false; }

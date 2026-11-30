@@ -18,6 +18,7 @@
  */
 
 #include "fzero_runtime.h"
+#include "fzero_wheelkit.h"
 #include "../tests/fzero_local_teleport.h"
 #include "fzero_renderer.h"
 #include "fzero_deluxe.h"
@@ -1095,6 +1096,7 @@ int FzeroStateGuardTripped(void) {
 }
 
 static void fzero_on_state_loaded(uint32_t version) {
+  FzeroWheelkitResetForce();
   discard_hd_jobs();
   FzeroRendererReset();
   (void)version;

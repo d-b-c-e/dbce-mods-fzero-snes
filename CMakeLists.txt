@@ -368,6 +368,8 @@ if(WIN32 AND WHEELKIT_SDK)
     if(BUILD_TESTING)
         add_executable(fzero_wheelkit_steering_tests tests/fzero_wheelkit_steering_tests.c)
         add_test(NAME fzero_wheelkit_steering COMMAND fzero_wheelkit_steering_tests)
+        add_executable(fzero_wheelkit_impact_tests tests/fzero_wheelkit_impact_tests.c)
+        add_test(NAME fzero_wheelkit_impact COMMAND fzero_wheelkit_impact_tests)
     endif()
 endif()
 

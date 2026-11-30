@@ -2920,6 +2920,7 @@ static int run_game(int argc, char **argv) {
     bool should_suspend = !local_two_player && (paused || (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED));
     if (should_suspend != suspended) {
       suspended = should_suspend;
+      if (suspended) FzeroWheelkitResetForce();
       FzeroDiagnosticsEvent(suspended ? "pause" : "resume", 0);
       snesrecomp_sdl_pause_audio_device(audio, suspended || !launcher_settings.enable_audio);
       g_reset_presentation_clock = true;
@@ -3068,6 +3069,7 @@ static int run_game(int argc, char **argv) {
                 g_ram[0x54], g_ram[0x55], g_ram[0x56], g_ram[0x52]);
         Die("F-Zero runtime execution failed");
       }
+      if (!online) FzeroWheelkitAfterFrame(input, g_ram);
       diagnostic_start = FzeroDiagnosticsBegin();
       FzeroDrawPpuFrame();
       if(online)FzeroNetplayFinish();
@@ -3099,6 +3101,7 @@ static int run_game(int argc, char **argv) {
        * Audio goes quiet for the duration, as it would for any paused
        * game. */
       snesrecomp_sdl_pause_audio_device(audio, true);
+      FzeroWheelkitResetForce();
       FzeroDiagnosticsEvent("menu_open", panel);
       if (panel == 1)
         savestate_menu_loop(&presenter, &running, &pad);

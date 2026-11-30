@@ -5,6 +5,7 @@
 #include "fzero_renderer.h"
 #include "fzero_deluxe.h"
 #include "fzero_wheelkit_steering.h"
+#include "fzero_wheelkit_impact.h"
 #include "wheelkit.h"
 
 #include <math.h>
@@ -16,7 +17,7 @@
 /* This build's own version, by the wheelkit repository's scheme (docs/versioning.md
  * there); its games/f-zero/wheelkit-mod.json says the same. The program's own
  * version stays upstream's. */
-#define FZERO_WHEELKIT_VERSION "0.9.5-alpha"
+#define FZERO_WHEELKIT_VERSION "0.9.6-alpha"
 
 static struct {
 #define X(ret, name, args) ret (WK_CALL *name) args;
@@ -205,31 +206,60 @@ static void telemetry(const uint8_t *ram, uint32_t input) {
   wk.wk_telemetry_frame(&car);
 }
 
-/* The old fork's force model (its main branch, src/fzero_ffb.cpp) at the levels the
- * owner drove on the R12 (his config.ini [ForceFeedback]: SteeringStrength 50,
- * Strength 12, ImpactStrength 50), as Steering strength 50: a spring of 0.5
- * (SteeringStrength x 100 of 10000) and a damper of 0.048 (Strength x 40) the wheel
- * runs itself and a road texture of 0.048 (0.084 on rough ground, $C7; Strength x 40
- * and x 70) at 18 to 42 Hz, each growing with speed to full at 2 units a frame
- * (30 m/s); a 120 ms knock of 0.5 (ImpactStrength x 100) when the machine loses 16 or
- * more energy ($C9) in a frame without boosting (A). */
-static void force(const uint8_t *ram, uint32_t input) {
-  static uint16_t energy;
-  static bool had;
-  static int cooldown;
-  bool racing = ram[0x54] == 2 && ram[0x55] >= 3;
-  float scale = racing ? fminf(s_car.speed / 30.05f, 1.0f) : 0.0f;
-  uint16_t now = read16(ram + 0xc9);
-  if (cooldown > 0) --cooldown;
-  if (racing && had && !s_car.jumped && energy >= now + 16 && !(input & 0x100u) && !cooldown) {
-    wk.wk_ffb_cue(WK_CUE_IMPACT, 0.5f, 120);
-    cooldown = 8;
-  }
-  energy = now;
-  had = racing;
-  wk.wk_ffb_set_spring(0.5f * scale);
+static FzeroImpactState s_impact;
+static unsigned s_force_frame;
+
+static void steady_force(const uint8_t *ram, float scale) {
+  /* Full coefficient at the existing speed knee. Road and damper keep their previous tune. */
+  wk.wk_ffb_set_spring(0.25f * scale);
   wk.wk_ffb_set_damper(0.048f * scale);
-  wk.wk_ffb_set_texture((ram[0xc7] ? 0.084f : 0.048f) * scale, 18.0f + 24.0f * scale);
+  wk.wk_ffb_set_texture((ram && ram[0xc7] ? 0.084f : 0.048f) * scale, 18.0f + 24.0f * scale);
+}
+
+void FzeroWheelkitResetForce(void) {
+  if (!s_on) return;
+  wk.wk_ffb_vibrate(0.f, 0.f, 0, 0);
+  s_impact = (FzeroImpactState){0};
+  s_car.have = false;
+  s_car.speed = 0.f;
+  s_car.jumped = false;
+  steady_force(NULL, 0.f);
+}
+
+void FzeroWheelkitAfterFrame(uint32_t input, const uint8_t *ram) {
+  if (!s_on) return;
+  telemetry(ram, input);
+  ++s_force_frame;
+
+  /* $C3.6 marks death; the other race-state bits leave the driving state.
+   * $C8 is rearmed by the cartridge's contact and surface damage routines.
+   * The A button and S-Jet state can change health without a contact. */
+  const uint8_t race_state = ram[0xc3];
+  const bool active = ram[0x54] == 2 && ram[0x55] >= 3 && ram[0x0f53] < 5 &&
+                      (race_state & ~0x40u) == 0 && (!s_panel || !wk.wk_panel_is_open());
+  const bool was_active = s_impact.previous.active;
+  const bool crashed = (race_state & 0x40u) != 0;
+  const FzeroImpact event = FzeroImpactStep(&s_impact, (FzeroImpactSample){
+    .active = active, .crashed = crashed, .boosted_button = (input & 0x100u) != 0,
+    .boosting = (ram[0x0d51] & 0x38u) == 0x08u, .discontinuity = s_car.jumped,
+    .energy = read16(ram + 0xc9), .damage_timer = ram[0xc8]});
+  if (!active || s_car.jumped) {
+    if (was_active) FzeroWheelkitResetForce();
+    return;
+  }
+  const float scale = crashed ? 0.f : fminf(s_car.speed / 30.05f, 1.0f);
+  steady_force(ram, scale);
+  if (event.kind != FZERO_IMPACT_NONE) {
+    const bool terminal = event.kind == FZERO_IMPACT_CRASH;
+    const float hz = terminal ? 25.f : 32.f;
+    const unsigned ms = terminal ? 250 : 140, fade = terminal ? 150 : 0;
+    const int queued = wk.wk_ffb_vibrate(event.magnitude, hz, ms, fade);
+    char line[240];
+    snprintf(line, sizeof(line), "f-zero: %s vibration at frame %u: damage=%u magnitude=%.3f hz=%.0f ms=%u fade=%u %s",
+             terminal ? "crash-out" : "contact", s_force_frame, event.damage, (double)event.magnitude, (double)hz,
+             ms, fade, queued ? "queued" : "refused");
+    wk.wk_log(line);
+  }
 }
 
 /* Under test input only (inject.on): every half second of a race with steady test input, what the mapping did and
@@ -314,8 +344,6 @@ uint32_t FzeroWheelkitFrame(uint32_t input, const uint8_t *ram) {
     snprintf(line, sizeof(line), "f-zero: scene %u %u", ram[0x54], ram[0x55]);
     wk.wk_log(line);
   }
-  telemetry(ram, input);
-  force(ram, input);
   static unsigned frames;
   wk_ffb_status st = {sizeof(st)};
   if (s_panel && ++frames % 30 == 0 && wk.wk_ffb_get_status(&st))
