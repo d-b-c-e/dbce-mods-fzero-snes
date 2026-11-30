@@ -158,6 +158,8 @@ typedef struct FzeroGlRenderer {
   SDL_Window *window;
   SDL_GLContext context;
   uint program;
+  uint crt_program;
+  GLint crt_raster;
   uint vao;
   uint vbo;
   uint overlay_vao;
@@ -245,7 +247,7 @@ static bool fzero_gl_create_quad(uint *vao, uint *vbo) {
   return *vao != 0 && *vbo != 0;
 }
 
-static bool fzero_gl_create_passthrough(FzeroGlRenderer *glr) {
+static GLuint fzero_gl_create_program(const GLchar *fs_code) {
   static const GLchar *vs_code = "#version 330 core\n" GLSL_CODE(
     layout(location = 0) in vec3 aPos;
     layout(location = 1) in vec2 aTexCoord;
@@ -255,28 +257,28 @@ static bool fzero_gl_create_passthrough(FzeroGlRenderer *glr) {
       TexCoord = aTexCoord;
     }
   );
-  const GLchar *fs_code = SnesGlPresentFragmentShader();
 
   uint vs = glCreateShader(GL_VERTEX_SHADER);
   uint fs = glCreateShader(GL_FRAGMENT_SHADER);
   glShaderSource(vs, 1, &vs_code, NULL);
   glShaderSource(fs, 1, &fs_code, NULL);
-  bool ok = fzero_gl_compile(vs, "vertex") && fzero_gl_compile(fs, "fragment");
-  if (ok) {
-    glr->program = glCreateProgram();
-    glAttachShader(glr->program, vs);
-    glAttachShader(glr->program, fs);
-    ok = fzero_gl_link(glr->program);
+  GLuint program = 0;
+  if (fzero_gl_compile(vs, "vertex") && fzero_gl_compile(fs, "fragment")) {
+    program = glCreateProgram();
+    glAttachShader(program, vs);
+    glAttachShader(program, fs);
+    if (!fzero_gl_link(program)) {
+      glDeleteProgram(program);
+      program = 0;
+    }
   }
   glDeleteShader(vs);
   glDeleteShader(fs);
-  if (!ok) return false;
-  return fzero_gl_create_quad(&glr->vao, &glr->vbo) &&
-         fzero_gl_create_quad(&glr->overlay_vao, &glr->overlay_vbo);
+  return program;
 }
 
 static bool fzero_gl_init(FzeroGlRenderer *glr, SDL_Window *window,
-                          const char *shader_path) {
+                          const char *shader_path, const char *crt_source) {
   memset(glr, 0, sizeof(*glr));
   glr->window = window;
   glr->context = SDL_GL_CreateContext(window);
@@ -288,7 +290,21 @@ static bool fzero_gl_init(FzeroGlRenderer *glr, SDL_Window *window,
     return false;
   }
   glGenTextures(1, &glr->texture.gl_texture);
-  if (!fzero_gl_create_passthrough(glr)) return false;
+  glr->program = fzero_gl_create_program(SnesGlPresentFragmentShader());
+  if (!glr->program || !fzero_gl_create_quad(&glr->vao, &glr->vbo) ||
+      !fzero_gl_create_quad(&glr->overlay_vao, &glr->overlay_vbo)) return false;
+  if (crt_source) {
+    glr->crt_program = fzero_gl_create_program(crt_source);
+    if (glr->crt_program) {
+      glr->crt_raster = glGetUniformLocation(glr->crt_program, "rasterSize");
+      glUseProgram(glr->crt_program);
+      glUniform1i(glGetUniformLocation(glr->crt_program, "texture1"), 0);
+      glUseProgram(0);
+      FzeroWheelkitNote("f-zero: display filter CRT Soft");
+    } else {
+      FzeroWheelkitNote("f-zero: CRT Soft did not compile; using unfiltered output");
+    }
+  }
   if (shader_path && shader_path[0]) {
     glr->shader = GlslShader_CreateFromFile(shader_path);
     if (!glr->shader) {
@@ -506,9 +522,27 @@ static void fzero_gl_screen_warp(FzeroGlRenderer *glr,int s,int x,int y,int w,in
   glBindBuffer(GL_ARRAY_BUFFER,0);glBindVertexArray(0);glUseProgram(0);
 }
 
+/* The game image is filtered once, before curve correction and the overlays. */
+static void fzero_gl_draw_crt(FzeroGlRenderer *glr, GLuint texture,
+    int x, int y, int w, int h, float raster_width, float raster_height) {
+  glViewport(x, y, w, h);
+  glActiveTexture(GL_TEXTURE0);
+  glBindTexture(GL_TEXTURE_2D, texture);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  glUseProgram(glr->crt_program);
+  glUniform2f(glr->crt_raster, raster_width, raster_height);
+  glBindVertexArray(glr->vao);
+  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+  glBindVertexArray(0);
+  glUseProgram(0);
+}
+
 /* Wheelkit three screens: the side screens' pictures (fzero_wheelkit.c), in a race only; black otherwise. Through
  * the display shader when one is set (an instance per side), and bent for curved glass. */
-static void fzero_gl_draw_sides(FzeroGlRenderer *glr,FzeroRect centre,int logical_width,int drawable_width,int drawable_height) {
+static void fzero_gl_draw_sides(FzeroGlRenderer *glr,FzeroRect centre,int logical_width,int raster_height,int drawable_width,int drawable_height) {
   static GLuint textures[2];
   const uint32_t *pixels[2];int w,h,rects[2][4];
   if(!FzeroWheelkitSides(centre.x,centre.y,centre.w,centre.h,drawable_width,drawable_height,logical_width,pixels,&w,&h,rects))return;
@@ -524,7 +558,11 @@ static void fzero_gl_draw_sides(FzeroGlRenderer *glr,FzeroRect centre,int logica
     bool curved=FzeroWheelkitCurveGrid(i?2:0,drawable_width,drawable_height,&columns,&rows,&uv) &&
                 fzero_gl_screen_target(glr,i?2:0,sw,sh);
     int vx=curved?0:x,vy=curved?0:y;
-    if(glr->side_shader[i]) {
+    if(glr->crt_program) {
+      /* Match the center's pitch if its image is letterboxed or pillarboxed. */
+      fzero_gl_draw_crt(glr, textures[i], vx, vy, sw, sh,
+                        (float)logical_width * sw / centre.w, (float)raster_height * sh / centre.h);
+    } else if(glr->side_shader[i]) {
       GlTextureWithSize side={textures[i],(uint16)w,(uint16)h};
       glBindVertexArray(glr->vao); /* as the centre's: the preset draws with the bound vertex array */
       GlslShader_Render(glr->side_shader[i],&side,vx,vy,sw,sh);
@@ -540,7 +578,7 @@ static void fzero_gl_draw_sides(FzeroGlRenderer *glr,FzeroRect centre,int logica
   }
 }
 static void fzero_gl_render(FzeroGlRenderer *glr, const uint8_t *pixels,
-                            int logical_width, int logical_height, FzeroViewport viewport,
+                            int logical_width, int logical_height, int raster_height, FzeroViewport viewport,
                             int drawable_width, int drawable_height) {
   uint64_t diagnostic_start = FzeroDiagnosticsBegin();
   GlTextureWithSize image=glr->texture;
@@ -586,7 +624,10 @@ static void fzero_gl_render(FzeroGlRenderer *glr, const uint8_t *pixels,
       fzero_gl_screen_target(glr,1,pane_width,drawable_height);
   if(curved)rect.x-=centre_x;
   glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D,image.gl_texture);
-  if (glr->shader) {
+  if (glr->crt_program) {
+    fzero_gl_draw_crt(glr, image.gl_texture, rect.x, viewport_y, rect.w, rect.h,
+                      viewport.width, raster_height);
+  } else if (glr->shader) {
     glBindVertexArray(glr->vao);
     GlslShader_Render(glr->shader, &image, rect.x, viewport_y, rect.w,
                       rect.h);
@@ -608,7 +649,7 @@ static void fzero_gl_render(FzeroGlRenderer *glr, const uint8_t *pixels,
     glUseProgram(0);
   }
   if(curved){fzero_gl_screen_warp(glr,1,centre_x,0,pane_width,drawable_height,curve_columns,curve_rows,curve_uv);rect.x+=centre_x;}
-  if(!g_compare_mode7)fzero_gl_draw_sides(glr,rect,viewport.width,drawable_width,drawable_height);
+  if(!g_compare_mode7)fzero_gl_draw_sides(glr,rect,viewport.width,raster_height,drawable_width,drawable_height);
   if(g_compare_mode7) {
     glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,glr->texture.gl_texture);
     glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
@@ -676,6 +717,7 @@ static void fzero_gl_destroy(FzeroGlRenderer *glr) {
   if (glr->overlay.gl_texture) glDeleteTextures(1, &glr->overlay.gl_texture);
   glDeleteTextures(1, &glr->texture.gl_texture);
   glDeleteProgram(glr->program);
+  if (glr->crt_program) glDeleteProgram(glr->crt_program);
   glDeleteBuffers(1, &glr->vbo);
   glDeleteVertexArrays(1, &glr->vao);
   if (glr->overlay_vbo) glDeleteBuffers(1, &glr->overlay_vbo);
@@ -1505,11 +1547,12 @@ static void present_frame(const FzeroPresenter *p, const uint32_t *panel,
   unsigned scale = FzeroHdScale();
   const uint8_t *pixels = hd_frame ? (const uint8_t *)hd_frame : p->pixels;
   int width = p->logical_width * (int)scale;
-  int height = (p->host_height ? p->host_height : FzeroFrameHeight()) * (int)scale;
+  int raster_height = p->host_height ? p->host_height : FzeroFrameHeight();
+  int height = raster_height * (int)scale;
   FzeroViewport display_viewport=p->viewport;
   if((FzeroLocalEnabled() || p->host_height==448) && !FzeroOnlineEnabled())display_viewport.aspect*=g_local_players>2?1.0:0.5;
   if (p->gl) {
-    fzero_gl_render(p->gl, pixels, width, height, display_viewport,
+    fzero_gl_render(p->gl, pixels, width, height, raster_height, display_viewport,
                     p->drawable_width, p->drawable_height);
     if (panel) {
       fzero_gl_draw_overlay(p->gl, panel, pw, ph, overlay_rect(p, is_menu),
@@ -1991,6 +2034,15 @@ static void set_env_default(const char *name, const char *value) {
 #endif
 }
 
+#ifdef FZERO_WHEELKIT
+/* Desktop writes the descriptor's launch toggles as 1/0 to config.ini. */
+static bool wheelkit_launch_option(const char *id, bool fallback) {
+  int saved;
+  return FzeroIniReadInt(g_config_path, "Options", id, &saved) &&
+         (saved == 0 || saved == 1) ? saved != 0 : fallback;
+}
+#endif
+
 static void configure_rewind(const RecompLauncherCSettings *settings) {
   char number[32];
   if (!settings->rewind_enabled) {
@@ -2126,6 +2178,26 @@ static int run_game(int argc, char **argv) {
   g_hotkey_rewind = resolve_hotkey("Rewind", "R");
   memcpy(g_quick_keys, launcher_settings.assist_key_bind, sizeof(g_quick_keys));
   memcpy(g_quick_pads, launcher_settings.assist_pad_bind, sizeof(g_quick_pads));
+  FzeroVideoSettings saved_video = g_video;
+  bool crt_requested = false;
+#ifdef FZERO_WHEELKIT
+  /* A direct ROM launch is Wheelkit Desktop's Play route. The stand-alone
+   * launcher continues to use its own settings. These overrides are session-only. */
+  if (explicit_rom && !force_launcher) {
+    launcher_settings.msu1_enabled = wheelkit_launch_option("msuMusic", true);
+    launcher_settings.rewind_enabled = wheelkit_launch_option("rewind", true);
+    const char *shader_override = getenv("FZERO_SHADER");
+    if (!shader_override || !*shader_override) {
+      launcher_settings.shader_path[0] = 0;
+      crt_requested = wheelkit_launch_option("crtFilter", false);
+    }
+    g_video.hd_mode7 = wheelkit_launch_option("hdMode7", true);
+#ifdef FZERO_HAS_DELUXE
+    g_video.bs_deluxe = g_video.bs_tracks = wheelkit_launch_option("bsDeluxe", true);
+    if (g_video.bs_tracks) FzeroTrackLoaderEnable(false);
+#endif
+  }
+#endif
   configure_rewind(&launcher_settings);
   size_t rom_size = 0;
   uint8_t *rom = read_rom(rom_path, &rom_size);
@@ -2258,7 +2330,8 @@ static int run_game(int argc, char **argv) {
   bool cpu_hd=!g_compare_mode7 && g_video.hd_mode7 && gpu_choice && !strcmp(gpu_choice,"0"); /* developer reference */
   bool want_gpu=g_compare_mode7 || (g_video.hd_mode7 && !cpu_hd);
   FzeroWheelkitStart(g_config_path, kBuildVersion);
-  bool use_gl_renderer = launcher_settings.shader_path[0] != 0 || want_gpu || FzeroWheelkitWantsGl();
+  const char *crt_source = crt_requested && !g_compare_mode7 ? FzeroWheelkitCrtSoftShader() : NULL;
+  bool use_gl_renderer = launcher_settings.shader_path[0] != 0 || crt_source || want_gpu || FzeroWheelkitWantsGl();
   if (use_gl_renderer) fzero_gl_prepare_window();
   if (want_gpu) { SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION,4); SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION,0); }
   /* Window scale is a real row on the Settings page, so it has to size the
@@ -2289,10 +2362,10 @@ static int run_game(int argc, char **argv) {
   const unsigned requested_texture_scale = texture_scale;
   bool gpu_hd=false;
   if (use_gl_renderer) {
-    bool gl_ok=fzero_gl_init(&gl_renderer,window,g_compare_mode7?NULL:launcher_settings.shader_path);
+    bool gl_ok=fzero_gl_init(&gl_renderer,window,g_compare_mode7?NULL:launcher_settings.shader_path,crt_source);
     if (!gl_ok && want_gpu && !gl_renderer.context) {
       fzero_gl_prepare_window();
-      gl_ok=fzero_gl_init(&gl_renderer,window,g_compare_mode7?NULL:launcher_settings.shader_path);
+      gl_ok=fzero_gl_init(&gl_renderer,window,g_compare_mode7?NULL:launcher_settings.shader_path,crt_source);
     }
     if (!gl_ok) {
       fprintf(stderr,"[fzero-hd] Desktop GL unavailable; using native SDL presentation\n");
@@ -2464,8 +2537,9 @@ static int run_game(int argc, char **argv) {
       .version = kBuildVersion, .revision = FZERO_SOURCE_REVISION,
       .framework_revision = FZERO_FRAMEWORK_REVISION, .ui_revision = FZERO_UI_REVISION,
       .build_type = FZERO_BUILD_TYPE, .compiler = FZERO_COMPILER,
-      .backend = "SDL", .shader = launcher_settings.shader_path,
-      .shader_loaded = use_gl_renderer && gl_renderer.shader != NULL,
+      .backend = "SDL",
+      .shader = use_gl_renderer && gl_renderer.crt_program ? "CRT Soft" : launcher_settings.shader_path,
+      .shader_loaded = use_gl_renderer && (gl_renderer.shader || gl_renderer.crt_program),
       .allocated_scale = texture_scale, .vsync = -99,
       .linear_filter = launcher_settings.linear_filter != 0,
       .audio_enabled = launcher_settings.enable_audio != 0,
@@ -2623,7 +2697,14 @@ static int run_game(int argc, char **argv) {
             for (unsigned i = 0; i < sizeof(rates) / sizeof(*rates); ++i)
               if (g_video.fps == rates[i]) { g_video.fps = rates[(i + 1) % 8]; break; }
           }
-          if (!FzeroVideoSave(&g_video, kVideoConfig)) fprintf(stderr, "[fzero] Unable to save video settings\n");
+          /* Only the hotkey's own changes are persisted. Desktop launch
+           * options and cartridge fallbacks apply to this session. */
+          saved_video.enhanced = g_video.enhanced;
+          saved_video.aspect = g_video.aspect;
+          saved_video.fps_enabled = g_video.fps_enabled;
+          saved_video.fps = g_video.fps;
+          if (!FzeroVideoSave(&saved_video, kVideoConfig))
+            fprintf(stderr, "[fzero] Unable to save video settings\n");
           next_display_check = 0;
           char title[192];
           snprintf(title, sizeof(title), "F-Zero Forever - %s - %s%u FPS",

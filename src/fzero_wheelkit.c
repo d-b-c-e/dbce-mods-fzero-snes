@@ -16,7 +16,7 @@
 /* This build's own version, by the wheelkit repository's scheme (docs/versioning.md
  * there); its games/f-zero/wheelkit-mod.json says the same. The program's own
  * version stays upstream's. */
-#define FZERO_WHEELKIT_VERSION "0.9.4-alpha"
+#define FZERO_WHEELKIT_VERSION "0.9.5-alpha"
 
 static struct {
 #define X(ret, name, args) ret (WK_CALL *name) args;
@@ -116,6 +116,10 @@ void FzeroWheelkitStart(const char *config_path, const char *version) {
   wk.wk_panel_set_text("help.runtime", wk.wk_runtime_version(), WK_TONE_NORMAL);
   wk.wk_panel_set_text("display.status", s_triples ? "Three screens, from your rig profile; the sides in a race" :
                        "One screen", WK_TONE_NORMAL);
+}
+
+const char *FzeroWheelkitCrtSoftShader(void) {
+  return s_on ? wk.wk_crt_soft_glsl() : NULL;
 }
 
 bool FzeroWheelkitWantsGl(void) { return s_panel; }

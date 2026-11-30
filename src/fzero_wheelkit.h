@@ -13,6 +13,7 @@
 void FzeroWheelkitStart(const char *config_path, const char *version);
 /* True when the panel needs the OpenGL presenter. */
 bool FzeroWheelkitWantsGl(void);
+const char *FzeroWheelkitCrtSoftShader(void);
 /* Once per simulated frame: player 1's input word with the wheel applied, and
  * the frame's telemetry and force from WRAM. */
 uint32_t FzeroWheelkitFrame(uint32_t input, const uint8_t *ram);
@@ -43,6 +44,7 @@ bool FzeroWheelkitSides(int x, int y, int w, int h, int drawable_width, int draw
 #else
 static inline void FzeroWheelkitStart(const char *c, const char *v) { (void)c; (void)v; }
 static inline bool FzeroWheelkitWantsGl(void) { return false; }
+static inline const char *FzeroWheelkitCrtSoftShader(void) { return 0; }
 static inline uint32_t FzeroWheelkitFrame(uint32_t input, const uint8_t *ram) { (void)ram; return input; }
 static inline void FzeroWheelkitPresent(int w, int h) { (void)w; (void)h; }
 static inline void FzeroWheelkitStop(void) {}
