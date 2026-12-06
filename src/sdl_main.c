@@ -12,6 +12,7 @@
 #include "fzero_hotkeys.h"
 #include "fzero_gamepad.h"
 #include "fzero_msu.h"
+#include "fzero_packs.h"
 #include "fzero_callouts.h"
 #include "fzero_replay.h"
 #include "fzero_state_mode.h"
@@ -51,10 +52,12 @@
 #include "spc_player.h"
 #include "types.h"
 
-#include "third_party/gl_core/gl_core_3_1.h"
+#include "gl_core_3_1.h"
 #include "glsl_shader.h"
 #include "desktop/config.h"
 #include "desktop/sdl_compat.h"
+#include "desktop/headless_capture.h"
+#include "host_args.h"
 #include "desktop/hd_gpu.h"
 #include "desktop/present_shader.h"
 
@@ -62,7 +65,15 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <errno.h>
+#include <limits.h>
 #include <string.h>
+
+#ifdef __ANDROID__
+extern void FzeroAndroidPrepare(void);
+extern uint32_t FzeroAndroidInput(void);
+extern void FzeroAndroidCommands(int *running, int *paused);
+#endif
 
 enum {
   kFrameWidth = 256,
@@ -281,7 +292,7 @@ static bool fzero_gl_init(FzeroGlRenderer *glr, SDL_Window *window,
   glr->window = window;
   glr->context = SDL_GL_CreateContext(window);
   if (!glr->context) return false;
-  SDL_GL_SetSwapInterval(1);
+  SDL_GL_SetSwapInterval(FzeroPresentationSwapInterval(&g_video));
   ogl_LoadFunctions();
   if (!ogl_IsVersionGEQ(3, 3)) {
     fprintf(stderr, "[fzero-gl] OpenGL 3.3 is required for GLSL shaders\n");
@@ -863,6 +874,44 @@ static void save_launcher_settings(const RecompLauncherCSettings *settings) {
   launcher_ini_kv_write(g_config_path, "Rewind", "Interval", number);
 }
 
+static int soundtrack_count(void *ctx) {
+  (void)ctx;
+  int count = 0;
+  while (FzeroPacksSoundtrackId((unsigned)count)) ++count;
+  return count;
+}
+static int soundtrack_choice(void *ctx, int index, RecompLauncherCMusicChoice *out) {
+  (void)ctx;
+  const char *id = index < 0 ? NULL : FzeroPacksSoundtrackId((unsigned)index);
+  if (!id || !out) return 0;
+  memset(out, 0, sizeof(*out));
+  snprintf(out->id, sizeof(out->id), "%s", id);
+  snprintf(out->name, sizeof(out->name), "%s", FzeroPacksSoundtrackName(id));
+  return 1;
+}
+static const char *soundtrack_selected(void *ctx) { (void)ctx; return FzeroPacksSelectedSoundtrack(); }
+static int soundtrack_select(void *ctx, const char *id) {
+  (void)ctx;
+  return FzeroPacksSelectSoundtrack(id) && FzeroTracksSave();
+}
+static const RecompLauncherCMusicProvider soundtrack_provider = {
+  .choice_count = soundtrack_count, .choice_get = soundtrack_choice,
+  .selected = soundtrack_selected, .select = soundtrack_select,
+  .description = "Import stock/expanded MSU-1 ZIPs or custom F-Zero Forever packs. "
+      "Custom manifests can replace original and/or custom course music. "
+      "Other custom courses keep their pack music; missing songs use SNES music. "
+      "Menu music follows this choice unless overridden in Mods.",
+  .import_type_id = "music", .folder_type_id = "music-folder"
+};
+static int content_changed(void *ctx, const char *id, int action) {
+  RecompLauncherCSettings *settings = ctx;
+  char selected[96];
+  snprintf(selected, sizeof(selected), "%s", FzeroPacksSelectedSoundtrack());
+  if (action > 0 && !FzeroPacksSelectSoundtrack(id)) return 0;
+  if (action < 0 && !strcmp(selected, id)) FzeroPacksSelectSoundtrack("");
+  if (action == 2) settings->msu1_enabled = 1;
+  return FzeroTracksSave();
+}
 static int resolve_rom(const char *executable, const char *explicit_rom,
                        bool force_launcher, char *path, size_t path_size,
                        RecompLauncherCSettings *settings) {
@@ -914,6 +963,7 @@ static int resolve_rom(const char *executable, const char *explicit_rom,
   game.has_shader = 1;
   game.msu1_supported = 1;
   game.msu1_managed = 1;
+  game.managed_music = &soundtrack_provider;
   game.msu1_note = "Music loads from each pack's music folder. Match the course filename: courses/huckmine.zip uses music/huckmine.pcm. Missing songs use the course's SNES soundtrack. Menu and event music is configured in Mods.";
   game.mods = FzeroModsProvider(&g_video, kVideoConfig, bundled_music);
   game.rom_cache_path = "rom.cfg";
@@ -972,12 +1022,23 @@ static int resolve_rom(const char *executable, const char *explicit_rom,
     fprintf(stderr, "[fzero-launcher] remembered ROM unavailable or invalid; opening launcher\n");
   }
 
+  /* Keep the input subsystem owned across launcher teardown. The existing
+   * preserve-SDL contract leaves these device identities valid when gameplay
+   * opens its independent handles; a GUID alone cannot distinguish twins. */
+  SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS,"1");
+  if(!snesrecomp_sdl_init(SDL_INIT_GAMECONTROLLER)) {
+    fprintf(stderr,"[fzero-input] Cannot initialize controllers: %s\n",SDL_GetError());
+    return -1;
+  }
+  recomp_launcher_set_preserve_sdl(1);
   fprintf(stderr, "[fzero-launcher] opening%s\n", force_launcher ? " (--launcher)" : "");
   game.custom_content = FzeroContentProvider("mods", assets_dir);
+  FzeroContentSetChangeCallback(content_changed, settings);
   int action =
       recomp_launcher_run_window("F-Zero Forever \xE2\x80\x94 Launcher", settings,
                                  &game, assets_dir, initial_rom, path,
                                  path_size);
+  recomp_launcher_set_preserve_sdl(0);
   int content_changed = FzeroContentShutdown();
   /* Whatever the launcher did, keep what the player chose there. Quitting is
    * as good a moment to persist as pressing Play. */
@@ -999,12 +1060,13 @@ static int resolve_rom(const char *executable, const char *explicit_rom,
 #endif
                    );
   }
-  if (action == 1) return 0;
+  if (action == 1) {SDL_Quit();return 0;}
   if (action == 0 && path[0]) return 1;
   if (initial_rom[0]) {
     snprintf(path, path_size, "%s", initial_rom);
     return 1;
   }
+  SDL_Quit();
   return -1;
 }
 
@@ -1044,17 +1106,29 @@ static uint32_t keyboard_input_from_keys(const uint8_t *keys,unsigned player) {
 }
 
 static uint32_t keyboard_input(void) {
-  return keyboard_input_from_keys(snesrecomp_sdl_get_keyboard_state(),0);
+  return keyboard_input_from_keys(snesrecomp_sdl_get_keyboard_state(),0)
+#ifdef __ANDROID__
+      | FzeroAndroidInput()
+#endif
+      ;
 }
 
+/* Headless capture: one tick per presented frame. */
+static uint32_t g_capture_tick=1;
+static bool g_capture_done;
 static void local_ui_keyboard_state(uint8_t *keys);
 static uint32_t keyboard_guest_input_for_player(unsigned player) {
+  if(HeadlessCapture_Enabled() || HeadlessCapture_HasInput())return HeadlessCapture_Pad(player,g_capture_tick);
   uint8_t keys[SDL_SCANCODE_COUNT];
   memcpy(keys, snesrecomp_sdl_get_keyboard_state(), sizeof(keys));
   local_ui_keyboard_state(keys);
   for (int i = 0; i < 2; ++i)
     if (g_quick_keys[i] > 0 && g_quick_keys[i] < SDL_SCANCODE_COUNT) keys[g_quick_keys[i]] = 0;
-  return keyboard_input_from_keys(keys,player);
+  return keyboard_input_from_keys(keys,player)
+#ifdef __ANDROID__
+      | (player==0 ? FzeroAndroidInput() : 0)
+#endif
+      ;
 }
 
 static uint32_t keyboard_guest_input(void) {return g_gameplay_keyboard?keyboard_guest_input_for_player(0):0;}
@@ -1075,10 +1149,11 @@ static uint32_t controller_input(SDL_GameController *pad) {
 /* The launcher's Volume slider, 0..100. Applied to the rendered block rather
  * than to the device, so it works identically on both SDL generations and on
  * whatever backend the player has. */
-static int g_audio_volume = 100;
+static SDL_atomic_t g_audio_volume = {100};
 static FILE *g_test_audio_output;
 
 static void fill_audio(Uint8 *stream, int len) {
+  if(HeadlessCapture_Enabled()){SDL_memset(stream,0,(size_t)len);return;}
   if (!g_snes || len < 4) {
     SDL_memset(stream, 0, (size_t)len);
     return;
@@ -1086,10 +1161,10 @@ static void fill_audio(Uint8 *stream, int len) {
   RtlRenderAudio((int16_t *)stream, len / 4, 2);
   if(g_test_audio_output && ftell(g_test_audio_output)<16*1024*1024)
     fwrite(stream,1,(size_t)len,g_test_audio_output);
-  if (g_audio_volume < 100) {
+  const int gain = SDL_AtomicGet(&g_audio_volume);
+  if (gain < 100) {
     int16_t *samples = (int16_t *)stream;
     int count = len / (int)sizeof(int16_t);
-    int gain = g_audio_volume < 0 ? 0 : g_audio_volume;
     for (int i = 0; i < count; i++)
       samples[i] = (int16_t)((samples[i] * gain) / 100);
   }
@@ -1160,6 +1235,16 @@ static double monotonic_seconds(void) {
   return (double)SDL_GetPerformanceCounter() / (double)SDL_GetPerformanceFrequency();
 }
 
+static void set_fullscreen(SDL_Window *window, bool enabled) {
+  snesrecomp_sdl_set_fullscreen(window, enabled);
+#if SNESRECOMP_SDL3
+  /* SDL3 may defer the transition. Query sizes/refresh and start the pacing
+   * clock only after the window has reached its requested presentation mode. */
+  if (!SDL_SyncWindow(window))
+    fprintf(stderr, "[fzero-display] Fullscreen transition did not settle: %s\n", SDL_GetError());
+#endif
+}
+
 static double display_refresh(SDL_Window *window) {
 #if SNESRECOMP_SDL3
   const SDL_DisplayMode *mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window));
@@ -1168,6 +1253,31 @@ static double display_refresh(SDL_Window *window) {
   SDL_DisplayMode mode;
   return SDL_GetCurrentDisplayMode(SDL_GetWindowDisplayIndex(window), &mode) == 0 ? mode.refresh_rate : 0;
 #endif
+}
+
+static void set_presentation_sync(bool use_gl, SDL_Renderer *renderer) {
+  /* SDL presentation already uses the host clock without blocking vsync. */
+  const int interval = use_gl ? FzeroPresentationSwapInterval(&g_video) : 0;
+  int effective = -99;
+  if (use_gl) {
+#if SNESRECOMP_SDL3
+    const bool ok = SDL_GL_SetSwapInterval(interval);
+#else
+    const bool ok = SDL_GL_SetSwapInterval(interval) == 0;
+#endif
+    if (!ok)
+      fprintf(stderr, "[fzero-display] Cannot set swap interval %d: %s\n", interval, SDL_GetError());
+#if SNESRECOMP_SDL3
+    SDL_GL_GetSwapInterval(&effective);
+#else
+    effective = SDL_GL_GetSwapInterval();
+#endif
+  } else {
+    snesrecomp_sdl_set_render_vsync(renderer, interval);
+    effective = snesrecomp_sdl_get_render_vsync(renderer);
+  }
+  fprintf(stderr, "[fzero-display] Swap interval requested=%d effective=%d\n", interval, effective);
+  FzeroDiagnosticsEvent("swap_interval", effective);
 }
 
 static int write_frame_bmp(const char *path, const uint8_t *pixels, int width,
@@ -1324,6 +1434,9 @@ typedef struct FzeroHotkey {
 
 static FzeroHotkey g_hotkey_menu;
 static FzeroHotkey g_hotkey_rewind;
+static FzeroHotkey g_hotkey_fps;
+static FzeroHotkey g_hotkey_volume_up;
+static FzeroHotkey g_hotkey_volume_down;
 
 static FzeroHotkey resolve_hotkey(const char *name, const char *fallback) {
   FzeroHotkeySpec spec;
@@ -1352,6 +1465,19 @@ static int hotkey_matches(const FzeroHotkey *hk, SDL_Keycode key, Uint16 mod) {
   if (mod & KMOD_CTRL) have |= FZERO_HOTKEY_MOD_CTRL;
   if (mod & KMOD_ALT) have |= FZERO_HOTKEY_MOD_ALT;
   return have == hk->mods;
+}
+
+static int adjust_volume(int delta) {
+  int volume = SDL_AtomicGet(&g_audio_volume) + delta;
+  if (volume < 0) volume = 0;
+  if (volume > 100) volume = 100;
+  SDL_AtomicSet(&g_audio_volume, volume);
+  char value[16], message[48];
+  snprintf(value, sizeof(value), "%d", volume);
+  launcher_ini_kv_write(g_config_path, "Sound", "Volume", value);
+  snprintf(message, sizeof(message), "Volume: %d%%", volume);
+  snes_osd_push(message, 1500);
+  return volume;
 }
 
 /* ── In-game overlays ─────────────────────────────────────────────────────
@@ -1527,6 +1653,19 @@ static void present_frame(const FzeroPresenter *p, const uint32_t *panel,
     FzeroWheelkitPresent(p->drawable_width, p->drawable_height);
     SDL_GL_SwapWindow(p->gl->window);
     FzeroDiagnosticsEnd(FZERO_DIAG_PRESENT, diagnostic_start);
+    return;
+  }
+  if(HeadlessCapture_Enabled()) {
+    FzeroRect rect=fzero_game_destination(display_viewport,p->drawable_width,p->drawable_height);
+    HeadlessCapture_Present(pixels,width*kBytesPerPixel,width,height,rect.x,rect.y,rect.w,rect.h,g_capture_tick);
+    if(HeadlessCapture_AudioEnabled()) {
+      static int16_t capture_audio[2048*2];
+      int n=HeadlessCapture_AudioFramesFor(g_capture_tick);
+      if(n>2048)n=2048;
+      RtlRenderAudio(capture_audio,n,2);
+      HeadlessCapture_Audio(capture_audio,n,g_capture_tick);
+    }
+    if(HeadlessCapture_Failed() || (HeadlessCapture_ExitFrame() && g_capture_tick>=HeadlessCapture_ExitFrame()))g_capture_done=true;
     return;
   }
   SDL_Rect source = {0, 0, width, height};
@@ -1725,22 +1864,30 @@ static void selftest_release_all(void) {
 
 /* A synthetic key press, so the keyboard binding is tested through the same
  * event pump a real one goes through — hotkey_matches included. */
-static void selftest_push_key(SDL_Keycode key) {
+static void selftest_push_key_mod(SDL_Keycode key, unsigned mods) {
   SDL_Event e;
   memset(&e, 0, sizeof(e));
   e.type = SDL_KEYDOWN;
 #if SNESRECOMP_SDL3
   e.key.key = key;
+  e.key.mod = (mods & FZERO_HOTKEY_MOD_CTRL ? KMOD_CTRL : 0) |
+              (mods & FZERO_HOTKEY_MOD_ALT ? KMOD_ALT : 0) |
+              (mods & FZERO_HOTKEY_MOD_SHIFT ? KMOD_SHIFT : 0);
   e.key.scancode = SDL_GetScancodeFromKey(key, NULL);
   e.key.down = true;
   e.key.repeat = false;
 #else
   e.key.keysym.sym = key;
+  e.key.keysym.mod = (mods & FZERO_HOTKEY_MOD_CTRL ? KMOD_CTRL : 0) |
+                     (mods & FZERO_HOTKEY_MOD_ALT ? KMOD_ALT : 0) |
+                     (mods & FZERO_HOTKEY_MOD_SHIFT ? KMOD_SHIFT : 0);
   e.key.state = SDL_PRESSED;
   e.key.repeat = 0;
 #endif
   SDL_PushEvent(&e);
 }
+
+static void selftest_push_key(SDL_Keycode key) { selftest_push_key_mod(key, 0); }
 
 static void selftest_attach(void) {
   const char *v = getenv("FZERO_OVERLAY_SELFTEST");
@@ -1777,6 +1924,51 @@ static void selftest_attach(void) {
 static void selftest_main_tick(long frame) {
   if (!g_selftest_pad) return;
   if (g_selftest_frame < 0 && !g_menu_pad_replay) return;
+  if (getenv("FZERO_TEST_VOLUME_HOTKEYS")) {
+    static unsigned step;
+    static int expected;
+    if (!step && frame >= g_selftest_frame) {
+      expected = SDL_AtomicGet(&g_audio_volume);
+      if (g_hotkey_volume_down.bound) expected = expected < 5 ? 0 : expected - 5;
+      selftest_push_key_mod(g_hotkey_volume_down.bound ? g_hotkey_volume_down.key : SDL_GetKeyFromName("Keypad -"), g_hotkey_volume_down.mods);
+      step = 1;
+    } else if ((step == 1 && frame >= g_selftest_frame + 8) ||
+               (step == 3 && frame >= g_selftest_frame + 24)) {
+      int saved = -1;
+      if (SDL_AtomicGet(&g_audio_volume) != expected ||
+          !FzeroIniReadInt(g_config_path, "Sound", "Volume", &saved) || saved != expected) {
+        fputs("volume-hotkeys-selftest: FAIL gain/persistence\n", stderr);
+        g_selftest_failed = 1; step = 4;
+      } else if (step == 1) step = 2;
+      else { fprintf(stderr, "volume-hotkeys-selftest: PASS gain=%d saved=%d down=%d up=%d\n", expected, saved, g_hotkey_volume_down.bound, g_hotkey_volume_up.bound); step = 4; }
+    } else if (step == 2 && frame >= g_selftest_frame + 16) {
+      if (g_hotkey_volume_up.bound) expected = expected > 95 ? 100 : expected + 5;
+      selftest_push_key_mod(g_hotkey_volume_up.bound ? g_hotkey_volume_up.key : SDL_GetKeyFromName("Keypad +"), g_hotkey_volume_up.mods);
+      step = 3;
+    }
+    return;
+  }
+  /* Reuse the real SDL hotkey fixture for the optional Game FPS contract. */
+  if(getenv("FZERO_TEST_FPS_READOUT")) {
+    static unsigned step;
+    static FzeroVideoSettings initial;
+    if(!step && frame>=g_selftest_frame) {
+      initial=g_video;selftest_push_key(g_hotkey_fps.key);step=1;
+    } else if((step==1 && frame>=g_selftest_frame+8) || (step==3 && frame>=g_selftest_frame+24)) {
+      bool visible=step==1?!initial.fps_readout:initial.fps_readout;
+      FzeroVideoSettings saved;const uint32_t *pixels=NULL;int w=0,h=0;
+      bool ok=g_video.fps_readout==visible && snes_osd_fps_visible()==visible &&
+          FzeroVideoLoad(&saved,kVideoConfig) && saved.fps_readout==visible &&
+          saved.crash_replay==initial.crash_replay && saved.fps_enabled==initial.fps_enabled && saved.fps==initial.fps;
+      if(visible)ok=ok && snes_osd_fps()>0 && snes_osd_image(&pixels,&w,&h) && pixels && w>0 && h>0;
+      if(!ok) {fputs("game-fps-selftest: FAIL hotkey/image/saved choices\n",stderr);g_selftest_failed=1;step=4;}
+      else if(step==1)step=2;
+      else {fprintf(stderr,"game-fps-selftest: PASS key=%u visible/saved roundtrip, rate=%g, recording=%d unchanged\n",(unsigned)g_hotkey_fps.key,snes_osd_fps(),saved.crash_replay);step=4;}
+    } else if(step==2 && frame>=g_selftest_frame+16) {
+      selftest_push_key(g_hotkey_fps.key);step=3;
+    }
+    return;
+  }
   if (g_menu_pad_replay) {
     /* Exercise the actual SDL gamepad path, including the user's button
      * mapping, instead of substituting the final guest input word. */
@@ -2019,8 +2211,20 @@ static void restart_mode_capture(void) {
   if(*FzeroCaptureDirectory())host_report_set_output_directory(FzeroCaptureDirectory());
 }
 #include "../tests/fzero_online_ui_driver.h"
+static bool capture_number(const char *text, long *value) {
+  char *end = NULL;
+  errno = 0;
+  long parsed = strtol(text, &end, 10);
+  if (errno || end == text || *end || parsed < 0) return false;
+  *value = parsed;
+  return true;
+}
+
 static int run_game(int argc, char **argv) {
   SDL_SetMainReady();
+#ifdef __ANDROID__
+  FzeroAndroidPrepare();
+#endif
   /* Launcher paths, imported shaders/music and saves are installation-relative,
    * even when a shortcut or terminal starts us in a different directory.
    * Resolve an explicit ROM against the caller's cwd before changing it. */
@@ -2032,6 +2236,33 @@ static int run_game(int argc, char **argv) {
   bool local_two_player=false;
   bool explicit_players=false;
   FzeroVersusConfig local_config={0,{0,1,2,3},2};
+  /* Headless capture flags (desktop/headless_capture.h) come out of argv first. */
+  static SnesrecompHostArgs capture_args;
+  static char capture_out_abs[1024],capture_wav_abs[1024],capture_input_abs[1024],capture_state_abs[1024];
+  bool capture_mode=false;
+  {
+    capture_args.capture_from=capture_args.capture_to=capture_args.exit_at_frame=-1;
+    capture_args.capture_every=1;
+    int kept=1;
+    for(int i=1;i<argc;++i) {
+      const char *a=argv[i];const bool value=i+1<argc;
+      if(value && !strcmp(a,"--capture-out")){if(!snesrecomp_abspath(argv[++i],capture_out_abs,sizeof capture_out_abs))return 2;capture_args.capture_out=capture_out_abs;}
+      else if(value && !strcmp(a,"--capture-wav")){if(!snesrecomp_abspath(argv[++i],capture_wav_abs,sizeof capture_wav_abs))return 2;capture_args.capture_wav=capture_wav_abs;}
+      else if(value && !strcmp(a,"--input-script")){if(!snesrecomp_abspath(argv[++i],capture_input_abs,sizeof capture_input_abs))return 2;capture_args.input_script=capture_input_abs;}
+      else if(value && !strcmp(a,"--capture-size")){char extra;if(sscanf(argv[++i],"%dx%d%c",&capture_args.capture_width,&capture_args.capture_height,&extra)!=2 || capture_args.capture_width<16 || capture_args.capture_height<16 || capture_args.capture_width>16384 || capture_args.capture_height>16384)return 2;}
+      else if(value && !strcmp(a,"--capture-from")){if(!capture_number(argv[++i],&capture_args.capture_from))return 2;}
+      else if(value && !strcmp(a,"--capture-to")){if(!capture_number(argv[++i],&capture_args.capture_to))return 2;}
+      else if(value && !strcmp(a,"--capture-every")){long every;if(!capture_number(argv[++i],&every) || every<1 || every>INT_MAX)return 2;capture_args.capture_every=(int)every;}
+      else if(value && !strcmp(a,"--exit-at-frame")){if(!capture_number(argv[++i],&capture_args.exit_at_frame))return 2;}
+      else if(value && !strcmp(a,"--load-state")){if(!snesrecomp_abspath(argv[++i],capture_state_abs,sizeof capture_state_abs))return 2;capture_args.load_state=capture_state_abs;}
+      else argv[kept++]=argv[i];
+    }
+    argc=kept;argv[argc]=NULL;
+    if(capture_args.capture_from>=0 && capture_args.capture_to>=0 && capture_args.capture_from>capture_args.capture_to)return 2;
+    capture_mode=HeadlessCapture_Configure(&capture_args);
+    if(HeadlessCapture_Failed()){HeadlessCapture_Finish();return 3;}
+    if(capture_mode)HeadlessCapture_SelectVideoDriver(false);
+  }
   for (int i = 1; i < argc; ++i) {
     if (!positional_only && !strcmp(argv[i], "--")) { positional_only = true; continue; }
     if (!positional_only && !strcmp(argv[i], "--launcher")) { force_launcher = true; continue; }
@@ -2077,6 +2308,10 @@ static int run_game(int argc, char **argv) {
     SDL_free((void *)base);
 #endif
   }
+#ifdef __ANDROID__
+  if ((!config_override || !*config_override) && snesrecomp_exe_dir_path("fzero-video.ini", video_config_path, sizeof(video_config_path)))
+    kVideoConfig=video_config_path;
+#endif
   if (!FzeroVideoLoad(&g_video, kVideoConfig))
     fprintf(stderr, "[fzero] Invalid video settings; invalid fields use defaults\n");
 #ifndef FZERO_HAS_DELUXE
@@ -2108,6 +2343,14 @@ static int run_game(int argc, char **argv) {
   int resolve_result =
       resolve_rom(argv[0], explicit_rom, force_launcher, rom_path, sizeof(rom_path), &launcher_settings);
   if (resolve_result <= 0) return resolve_result == 0 ? 0 : 2;
+  if(capture_mode) {
+    /* Seats are fed by the input script through the keyboard path; nothing
+     * from the desktop (pads, audio device, shader, fullscreen) is used. */
+    for(int i=0;i<4;++i)launcher_settings.player_src[i]=1;
+    launcher_settings.enable_audio=0;
+    launcher_settings.fullscreen=0;
+    launcher_settings.shader_path[0]=0;
+  }
   if(!explicit_players) {local_config.player_count=(uint8_t)g_video.local_players;g_local_players=g_video.local_players;}
   const bool online=FzeroNetplayWanted(&launcher_settings);
   if(online)local_two_player=true;
@@ -2117,13 +2360,17 @@ static int run_game(int argc, char **argv) {
   }
   if (!g_video.enhanced) {
     g_video.aspect = launcher_aspect(launcher_settings.aspect_index);
-    if (!online && !FzeroVideoSave(&g_video, kVideoConfig))
+    if (!online && !capture_mode && !FzeroVideoSave(&g_video, kVideoConfig))
       fprintf(stderr, "[fzero] Unable to save video settings\n");
   }
   g_config.linear_filtering = launcher_settings.linear_filter != 0;
   /* After the launcher, which may have just rewritten [KeyMap]. */
   g_hotkey_menu = resolve_hotkey("SaveStateMenu", "F7");
   g_hotkey_rewind = resolve_hotkey("Rewind", "R");
+  g_hotkey_fps = resolve_hotkey("DisplayPerf", "F");
+  g_hotkey_volume_up = resolve_hotkey("VolumeUp", "Keypad +");
+  g_hotkey_volume_down = resolve_hotkey("VolumeDown", "Keypad -");
+  snes_osd_set_fps_visible(g_video.fps_readout);
   memcpy(g_quick_keys, launcher_settings.assist_key_bind, sizeof(g_quick_keys));
   memcpy(g_quick_pads, launcher_settings.assist_pad_bind, sizeof(g_quick_pads));
   configure_rewind(&launcher_settings);
@@ -2190,8 +2437,8 @@ static int run_game(int argc, char **argv) {
   SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
   /* SDL_Init flipped to true-on-success in SDL3 and inverts silently in its
    * old `!= 0` form, so it must route through the shim. */
-  if (!snesrecomp_sdl_init(SDL_INIT_VIDEO | SDL_INIT_AUDIO |
-                           SDL_INIT_GAMECONTROLLER)) {
+  if (!snesrecomp_sdl_init(capture_mode ? SDL_INIT_VIDEO :
+                           SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER)) {
     fprintf(stderr, "SDL initialization failed: %s\n", SDL_GetError());
     free(rom);
     return 3;
@@ -2231,6 +2478,16 @@ static int run_game(int argc, char **argv) {
     Die(*FzeroTracksError() ? FzeroTracksError() : "Cannot create the selected profile's save directory. Use a shorter save root.");
   if (!FzeroMsuSelectSaveRoot()) Die(FzeroMsuError());
   RtlReadSram();
+  if (capture_args.load_state) {
+    if (online || !FzeroStateFileAcceptable(capture_args.load_state) ||
+        !RtlLoadSnapshot(capture_args.load_state)) {
+      fprintf(stderr, "capture: cannot load state '%s'\n", capture_args.load_state);
+      HeadlessCapture_Finish();
+      return 3;
+    }
+    fprintf(stderr, "capture: loaded state '%s'\n", capture_args.load_state);
+  }
+
   /* Same opt-in transport log as Mega Man X's diagnostic recording. Respect
    * an explicit environment override; the shared stack reads this at setup. */
   if(online && g_video.crash_replay && !getenv("SNES_NET_DIAG")) {
@@ -2255,10 +2512,15 @@ static int run_game(int argc, char **argv) {
   if(g_compare_mode7 && (online || local_two_player))Die("Mode 7 comparison uses a single-player scene");
   FzeroRendererSetSupersample(g_video.hd_supersample);
   const char *gpu_choice=getenv("FZERO_HD_GPU");
-  bool cpu_hd=!g_compare_mode7 && g_video.hd_mode7 && gpu_choice && !strcmp(gpu_choice,"0"); /* developer reference */
+  bool cpu_hd=!g_compare_mode7 && g_video.hd_mode7 && ((gpu_choice && !strcmp(gpu_choice,"0")) || capture_mode); /* developer reference */
   bool want_gpu=g_compare_mode7 || (g_video.hd_mode7 && !cpu_hd);
   FzeroWheelkitStart(g_config_path, kBuildVersion);
   bool use_gl_renderer = launcher_settings.shader_path[0] != 0 || want_gpu || FzeroWheelkitWantsGl();
+#ifdef __ANDROID__
+  /* The SDL GLES presenter retains the native adaptive renderer. Desktop
+   * GL4 shaders/HD compute have a separate API contract. */
+  cpu_hd=g_video.hd_mode7;want_gpu=false;use_gl_renderer=false;
+#endif
   if (use_gl_renderer) fzero_gl_prepare_window();
   if (want_gpu) { SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION,4); SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION,0); }
   /* Window scale is a real row on the Settings page, so it has to size the
@@ -2268,20 +2530,25 @@ static int run_game(int argc, char **argv) {
   if (window_scale < 1 || window_scale > 8) window_scale = 3;
   int initial_width=256*window_scale*(g_compare_mode7?2:1),initial_height=192*window_scale;
   if(online)initial_width=(int)(initial_height*FzeroNetplayViewport(&g_video,0,0).aspect+0.5);
+  if(capture_mode)HeadlessCapture_OutputSize(&initial_width,&initial_height);
   SDL_Window *window = snesrecomp_sdl_create_window(
       comparison_title(), initial_width, initial_height,
       SDL_WINDOW_RESIZABLE | kHighDpiFlag |
           (use_gl_renderer ? SDL_WINDOW_OPENGL : 0) |
+#ifdef __ANDROID__
+          SDL_WINDOW_FULLSCREEN_DESKTOP |
+#endif
           (getenv("FZERO_TEST_LOCAL_UI_HIDDEN")?SDL_WINDOW_HIDDEN:0));
   if (!window) Die("Unable to create the game window");
   int span[4];
+  bool wk_spanned = false;
   if (!g_compare_mode7 && !online && FzeroWheelkitSpan(span)) {
     /* Three screens from the rig profile: one borderless window over the three, in place of fullscreen. */
     SDL_SetWindowBordered(window, false);
     SDL_SetWindowPosition(window, span[0], span[1]);
     SDL_SetWindowSize(window, span[2], span[3]);
-  } else if (launcher_settings.fullscreen && !g_compare_mode7)
-    snesrecomp_sdl_set_fullscreen(window, true);
+    wk_spanned = true;
+  }
   FzeroGlRenderer gl_renderer;
   SDL_Renderer *renderer = NULL;
   SDL_Texture *texture = NULL;
@@ -2302,7 +2569,6 @@ static int run_game(int argc, char **argv) {
       window=snesrecomp_sdl_create_window(kWindowTitle,initial_width,initial_height,
           SDL_WINDOW_RESIZABLE | kHighDpiFlag | (getenv("FZERO_TEST_LOCAL_UI_HIDDEN")?SDL_WINDOW_HIDDEN:0));
       if(!window)Die("Unable to create the native game window");
-      if(launcher_settings.fullscreen)snesrecomp_sdl_set_fullscreen(window,true);
     }
     if (gl_ok && want_gpu) {
       gl_renderer.hd_gpu=SnesHdGpuCreate();
@@ -2342,6 +2608,12 @@ static int run_game(int argc, char **argv) {
                                       launcher_settings.linear_filter != 0);
     snesrecomp_sdl_set_texture_opaque(texture);
   }
+  /* Match Alt+Enter: initialize the renderer in a normal window, then enter
+   * fullscreen with that renderer already attached. Some drivers otherwise
+   * retain a different swap/presentation state until a later mode cycle. */
+  if (launcher_settings.fullscreen && !g_compare_mode7 && !wk_spanned)
+    set_fullscreen(window, true);
+  set_presentation_sync(use_gl_renderer, renderer);
   if (texture_scale != requested_texture_scale) {
     char message[256];
     snprintf(message, sizeof(message),
@@ -2379,10 +2651,10 @@ static int run_game(int argc, char **argv) {
    * drawn and then ignored, which is why changing either did nothing. */
   int audio_freq = launcher_settings.audio_freq;
   if (audio_freq < 8000 || audio_freq > 96000) audio_freq = 32040;
+  if (capture_mode) audio_freq = HeadlessCapture_AudioRate();
   wanted.freq = audio_freq;
   RtlSetAudioOutputRate(audio_freq);
-  g_audio_volume = launcher_settings.volume;
-  if (g_audio_volume < 0 || g_audio_volume > 100) g_audio_volume = 100;
+  SDL_AtomicSet(&g_audio_volume, launcher_settings.volume < 0 || launcher_settings.volume > 100 ? 100 : launcher_settings.volume);
   if(!FzeroCalloutsConfigure(g_video.lap_callouts,g_video.lap_boost_wav,g_video.final_lap_wav,g_video.lap_boost_second_lap_only,g_video.finish_wav))
     fputs("[lap-callouts] Both WAV recordings are required; callouts disabled.\n",stderr);
   wanted.format = AUDIO_S16SYS;
@@ -2393,6 +2665,7 @@ static int run_game(int argc, char **argv) {
     if(!g_test_audio_output)Die("Cannot open test audio output");
   }
   SDL_AudioDeviceID audio = 0;
+  if (!capture_mode) {
 #if SNESRECOMP_SDL3
   /* SDL_AudioSpec has no `samples`/`callback` in SDL3: the device is opened as
    * a stream and the callback is supplied separately. */
@@ -2407,6 +2680,7 @@ static int run_game(int argc, char **argv) {
 #endif
   if (!audio) Die("Unable to open the audio device");
   snesrecomp_sdl_pause_audio_device(audio, launcher_settings.enable_audio == 0);
+  }
 
   /* Before the pad scan below, so the virtual pad is the one player 1 gets. */
   selftest_attach();
@@ -2417,9 +2691,9 @@ static int run_game(int argc, char **argv) {
    * available pad on a keyboard-only client duplicates the other client's
    * physical controller when testing two instances on one computer. */
   g_gameplay_keyboard=!online || launcher_settings.player_src[0]==1;
-  g_gameplay_gamepad=!online || launcher_settings.player_src[0]==2;
+  g_gameplay_gamepad=!capture_mode && (!online || launcher_settings.player_src[0]==2);
   FzeroGamepadConfigure(g_config_path, g_selftest_pad ? g_selftest_guid : launcher_settings.player_gamepad_guid[0],
-                         launcher_settings.deadzone[0]);
+                         launcher_settings.deadzone[0], g_selftest_pad ? 0 : launcher_settings.player_gamepad_instance[0]);
   if(g_gameplay_gamepad)FzeroGamepadRefresh(&pad);
   if(online)fprintf(stderr,"[fzero-input] online source=%s\n",g_gameplay_gamepad?"gamepad":g_gameplay_keyboard?"keyboard":"none");
   FzeroLocalControls *local_controls=local_two_player && !online?
@@ -2427,7 +2701,7 @@ static int run_game(int argc, char **argv) {
   bool title_picker = false;
   double menu_audio_deadline = 0;
   if(local_two_player && !online && !local_controls)Die("Cannot allocate local two-player controls");
-  if(local_controls)FzeroLocalControlsAssignPlayers(local_controls,launcher_settings.player_src,launcher_settings.player_gamepad_guid,4);
+  if(local_controls)FzeroLocalControlsAssignPlayers(local_controls,launcher_settings.player_src,launcher_settings.player_gamepad_guid,launcher_settings.player_gamepad_instance,4);
   uint64_t local_controls_generation=RtlStateGeneration();
 
   bool sp_release=false;
@@ -2439,9 +2713,11 @@ static int run_game(int argc, char **argv) {
   const char *auto_close = getenv("SNESRECOMP_AUTOCLOSE_FRAMES");
   if (auto_close) auto_close_frames = strtol(auto_close, NULL, 10);
   const char *benchmark_env = getenv("FZERO_BENCHMARK");
-  const bool benchmark = benchmark_env && !strcmp(benchmark_env, "1");
-  if (benchmark && (auto_close_frames <= 0 || online))
+  const bool benchmark_requested = benchmark_env && !strcmp(benchmark_env, "1");
+  if (benchmark_requested && (auto_close_frames <= 0 || online))
     Die("Desktop benchmarking requires a finite offline frame limit");
+  /* Capture runs unpaced: one simulated frame and one presentation per pass. */
+  const bool benchmark = benchmark_requested || capture_mode;
   const double benchmark_start = monotonic_seconds();
   FzeroClock clock;
   double actual_refresh = display_refresh(window);
@@ -2562,6 +2838,9 @@ static int run_game(int argc, char **argv) {
       }
       FzeroDiagnosticsSample(&diagnostic_frame, false);
     }
+#ifdef __ANDROID__
+    FzeroAndroidCommands(&running, &paused);
+#endif
     online_menu_test(frames);
     online_source_test(frames);
     SDL_Event event;
@@ -2579,6 +2858,14 @@ static int run_game(int argc, char **argv) {
         continue;
       }
       if (event.type == SDL_KEYDOWN) {
+        if (hotkey_matches(&g_hotkey_volume_down, SNESRECOMP_SDL_EVENT_KEY(event), (Uint16)SNESRECOMP_SDL_EVENT_MOD(event))) {
+          launcher_settings.volume = adjust_volume(-5);
+          continue;
+        }
+        if (hotkey_matches(&g_hotkey_volume_up, SNESRECOMP_SDL_EVENT_KEY(event), (Uint16)SNESRECOMP_SDL_EVENT_MOD(event))) {
+          launcher_settings.volume = adjust_volume(5);
+          continue;
+        }
 #if SNESRECOMP_SDL3
         int scancode = event.key.scancode;
 #else
@@ -2589,6 +2876,13 @@ static int run_game(int argc, char **argv) {
       if (event.type == SDL_KEYDOWN && !event.key.repeat) {
         /* Hotkeys are tested before the quick slots, so a binding on an
          * F-key takes that key from the slot behind it. */
+        if (hotkey_matches(&g_hotkey_fps, SNESRECOMP_SDL_EVENT_KEY(event),
+                           SNESRECOMP_SDL_EVENT_MOD(event))) {
+          g_video.fps_readout=!g_video.fps_readout;
+          snes_osd_set_fps_visible(g_video.fps_readout);
+          if(!FzeroVideoSave(&g_video,kVideoConfig))fprintf(stderr,"[fzero] Unable to save Game FPS choice\n");
+          continue;
+        }
         if (hotkey_matches(&g_hotkey_menu, SNESRECOMP_SDL_EVENT_KEY(event),
                            (Uint16)SNESRECOMP_SDL_EVENT_MOD(event))) {
           if(race_running)continue;
@@ -2625,6 +2919,7 @@ static int run_game(int argc, char **argv) {
           }
           if (!FzeroVideoSave(&g_video, kVideoConfig)) fprintf(stderr, "[fzero] Unable to save video settings\n");
           next_display_check = 0;
+          set_presentation_sync(use_gl_renderer, renderer);
           char title[192];
           snprintf(title, sizeof(title), "F-Zero Forever - %s - %s%u FPS",
                    g_video.enhanced ? FzeroAspectName(g_video.aspect) : "4:3",
@@ -2668,9 +2963,12 @@ static int run_game(int argc, char **argv) {
           case SDLK_RETURN: {
             if (!(mod & KMOD_ALT)) break;
             Uint32 flags = (Uint32)SDL_GetWindowFlags(window);
-            snesrecomp_sdl_set_fullscreen(
+            set_fullscreen(
                 window,
                 (flags & SNESRECOMP_SDL_WINDOW_FULLSCREEN_DESKTOP) == 0);
+            next_display_check = 0;
+            set_presentation_sync(use_gl_renderer, renderer);
+            g_reset_presentation_clock = true;
             break;
           }
           default:
@@ -2693,7 +2991,7 @@ static int run_game(int argc, char **argv) {
       local_two_player=true;debug_server_set_ram(g_snes->ram,0x20000);
       local_controls=FzeroLocalControlsCreate(local_config,false);
       if(!local_controls)Die("Cannot allocate local controls");
-      FzeroLocalControlsAssignPlayers(local_controls,launcher_settings.player_src,launcher_settings.player_gamepad_guid,4);
+      FzeroLocalControlsAssignPlayers(local_controls,launcher_settings.player_src,launcher_settings.player_gamepad_guid,launcher_settings.player_gamepad_instance,4);
       local_controls_generation=RtlStateGeneration();
       if(getenv("FZERO_TEST_LOCAL_UI"))host_report_breadcrumb("Title VS controls ready");
       snes_rewind_configure();SDL_UnlockMutex(g_audio_mutex);
@@ -2901,6 +3199,7 @@ static int run_game(int argc, char **argv) {
     /* Viewport policy and input sampling change only at simulation boundaries. */
     for (unsigned batch = 0; !panel && !paused && batch < (benchmark ? 1u : 4u) &&
                              (benchmark || FzeroClockSimulationDue(&clock, now)); ++batch) {
+      g_capture_tick=(uint32_t)frames+1;
       selftest_main_tick(frames);
       if (!scripted_save_done && frames == scripted_save.frame) {
         scripted_save_done=true;
@@ -3000,6 +3299,7 @@ static int run_game(int argc, char **argv) {
       frames++;
       if(g_compare_pause_after_frame){g_compare_pause_after_frame=false;if(!benchmark)paused=1;}
       FzeroClockSimulationDone(&clock);
+      snes_osd_note_frame(); /* Once per logical game tick, including local VS. */
       now = monotonic_seconds();
       if (auto_close_frames > 0 && frames >= auto_close_frames) { running = 0; break; }
     }
@@ -3039,6 +3339,10 @@ static int run_game(int argc, char **argv) {
     }
 
     if (benchmark || FzeroClockPresentationDue(&clock, now)) {
+      /* A synchronized swap may finish just after the next deadline. Advancing
+       * from that completion time skips another refresh, halving presentation
+       * on drivers that block here instead of in the desktop compositor. */
+      FzeroClockPresentationBegin(&clock, monotonic_seconds());
       uint64_t diagnostic_start = FzeroDiagnosticsBegin();
       /* The emergency portable grid path stays bounded. Successful GPU
        * camera packets use the requested detail, independently of this cap. */
@@ -3061,8 +3365,8 @@ static int run_game(int argc, char **argv) {
                                      FzeroFrameHeight());
       snes_rewind_note_framebuffer((const uint32_t *)pixels, logical_width,
                                    FzeroFrameHeight());
-      FzeroClockPresentationDone(&clock, monotonic_seconds());
       ++presentations;
+      if(g_capture_done || (HeadlessCapture_ExitFrame() && frames>=HeadlessCapture_ExitFrame()))running=0;
     }
     if (running && !benchmark) {
       uint64_t diagnostic_start = FzeroDiagnosticsBegin();
@@ -3077,6 +3381,7 @@ static int run_game(int argc, char **argv) {
     FzeroDiagnosticsSample(&diagnostic_frame, true);
     FzeroDiagnosticsStop();
   }
+  HeadlessCapture_Finish();
   fprintf(stderr, "[fzero-presentation] simulation=%ld presentations=%llu missed=%llu target_hz=%.3f\n",
           frames, (unsigned long long)presentations,
           (unsigned long long)(missed_presentations + clock.missed_presentations), hz);
@@ -3159,9 +3464,13 @@ static int run_game(int argc, char **argv) {
   free(rom);
   /* A self-test that printed FAIL must not exit 0: a harness that only reads
    * the exit status would otherwise record a pass. */
-  return g_selftest_failed ? 4 : 0;
+  return g_selftest_failed ? 4 : HeadlessCapture_Failed() ? 3 : 0;
 }
+#ifdef __ANDROID__
+__attribute__((visibility("default"))) int SDL_main(int argc,char **argv) {
+#else
 int main(int argc,char **argv) {
+#endif
   int result;
   do {result=run_game(argc,argv);}while(!result && FzeroNetplayResume());
   return result;

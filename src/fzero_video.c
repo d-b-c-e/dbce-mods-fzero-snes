@@ -11,14 +11,14 @@
 
 static const char *const aspect_names[] = {"4:3", "16:9", "21:9", "32:9", "Fit"};
 
-/* CGP car rebalances, local VS and GPU Mode 7 default on. Aspect follows
+/* CGP cars and rebalances, local VS and GPU Mode 7 default on. Aspect follows
  * the window, presentation rate follows the display. Hosts that need the
  * stock baseline (headless captures, tools) call FzeroVideoStock(). */
 void FzeroVideoDefaults(FzeroVideoSettings *s) {
   *s = (FzeroVideoSettings){.enhanced = true, .aspect = FZERO_ASPECT_FIT,
                             .fps = 0, .fps_enabled = true, .local_two_player = true, .local_players = 2,
                             .hd_mode7 = true, .hd_scale = 4, .hd_supersample = 1, .diagnostics = false, .crash_replay = true,
-                            .gameplay = {.enabled=FZERO_RULE_DEFAULT_MASK, .tuning=2, .boost=2, .exhaust=2, .stock_rebalance=15, .always_records=true}};
+                            .gameplay = {.enabled=FZERO_RULE_DEFAULT_MASK, .tuning=2, .boost=2, .exhaust=2, .vehicle_packs=7, .stock_rebalance=15, .always_records=true}};
 }
 
 void FzeroVideoStock(FzeroVideoSettings *s) {
@@ -67,6 +67,10 @@ double FzeroPresentationHz(unsigned fps, double refresh) {
   if (fps) return fps;
   if (!isfinite(refresh) || refresh < 1) return 60;
   return fmin(refresh, 360);
+}
+
+int FzeroPresentationSwapInterval(const FzeroVideoSettings *s) {
+  return s->fps_enabled && s->fps && FzeroValidFps(s->fps) ? 0 : 1;
 }
 
 FzeroViewport FzeroCalculateViewport(const FzeroVideoSettings *s, int w, int h) {
@@ -151,6 +155,9 @@ bool FzeroVideoLoad(FzeroVideoSettings *s, const char *path) {
     } else if (!strcmp(key,"LocalTwoPlayer")) {
       if(!strcmp(value,"0") || !strcmp(value,"1"))s->local_two_player=value[0]=='1';
       else valid=false;
+    } else if (!strcmp(key,"FpsReadout")) {
+      if(!strcmp(value,"0") || !strcmp(value,"1"))s->fps_readout=value[0]=='1';
+      else valid=false;
     } else if (!strcmp(key, "CrashReplay")) {
       if (!strcmp(value, "0") || !strcmp(value, "1")) s->crash_replay = value[0] == '1';
       else valid = false;
@@ -203,9 +210,8 @@ bool FzeroVideoLoad(FzeroVideoSettings *s, const char *path) {
   if (!has_cars) s->bs_deluxe = legacy_bs;
   if (!has_tracks && has_legacy_bs) s->bs_tracks = legacy_bs;
   if (!has_fps_toggle) s->fps_enabled = s->enhanced; /* migrate combined checkpoint mod */
-  /* Old slot profiles cannot establish which ships the user intended. Retire
-   * those three choices without silently opting into new content. A saved
-   * conflict resolves to the explicitly preserved stock BS vehicle mode. */
+  /* Retired slot profiles cannot establish which ships the user intended.
+   * A saved conflict resolves to the explicitly preserved stock BS mode. */
   s->gameplay.enabled &= FZERO_RULE_SELECTABLE_MASK;
   if(s->bs_deluxe)s->gameplay.vehicle_packs=s->gameplay.stock_rebalance=0;
   /* Former partial car packs/rebalances opt into their complete groups,
@@ -234,6 +240,7 @@ bool FzeroVideoSave(const FzeroVideoSettings *s, const char *path) {
                     s->hd_mode7, s->hd_scale >= FZERO_HD_SCALE_MIN && s->hd_scale <= FZERO_GPU_HD_SCALE_MAX ? s->hd_scale : (unsigned)kSnesHdDefaultScale, s->hd_supersample>=1 && s->hd_supersample<=4?s->hd_supersample:1, s->diagnostics) > 0;
   if (fprintf(f, "AlwaysShowRecords=%d\n", s->gameplay.always_records) < 0) ok = false;
   if (fprintf(f, "CrashReplay=%d\n", s->crash_replay) < 0) ok = false;
+  if (fprintf(f,"FpsReadout=%d\n",s->fps_readout)<0)ok=false;
   if (fprintf(f,"LocalTwoPlayer=%d\n",s->local_two_player)<0)ok=false;
   if(fprintf(f,"LocalPlayers=%u\nFinishWav=%s\n",s->local_players,s->finish_wav)<0)ok=false;
   if(fprintf(f,"LapCallouts=%d\nLapBoostSecondLapOnly=%d\nLapBoostWav=%s\nFinalLapWav=%s\n",
@@ -264,7 +271,7 @@ void FzeroClockSimulationDone(FzeroClock *c) {
 bool FzeroClockPresentationDue(const FzeroClock *c, double now) {
   return now >= c->next_presentation;
 }
-void FzeroClockPresentationDone(FzeroClock *c, double now) {
+void FzeroClockPresentationBegin(FzeroClock *c, double now) {
   double period = 1.0 / c->presentation_hz;
   double overdue = fmax(0, now - c->next_presentation);
   uint64_t missed = (uint64_t)floor(overdue / period);

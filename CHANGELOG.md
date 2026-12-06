@@ -1,4 +1,105 @@
-﻿# Changelog
+# Changelog
+
+## 2.1.2 - Volume shortcuts and clearer Mods labels
+
+- Apply volume shortcuts during play, including custom bindings and cleared
+  keys, and remember volume changes between launches.
+- Show each feature once in the Mods list and keep package versions in Details.
+- Use the host-native frame, audio and DSP providers in desktop builds.
+
+## 2.1.1 - Controller ownership and Game FPS
+
+- Keep each connected controller assigned to one player. Selecting it for
+  another player transfers it there without clearing several player cards.
+- Preserve separate assignments for two controllers of the same model,
+  including launcher-to-game handoff and reconnects.
+- Wire the FPS shortcut and add an optional Game FPS readout in Mods. Its saved
+  choice is independent of Presentation FPS and crash/input recording.
+
+## 2.1.0 - Android
+
+- Add a signed Android APK with a native touch launcher, verified ROM import,
+  Settings and Mods, multitouch racing controls and standard gamepad support.
+- Default to adaptive Fit to screen. Preserve saved screen and mod choices.
+- Keep quick save/load, local records and default-on crash/replay recording;
+  expose recording and optional portable HD rendering in Mods.
+
+## 2.0.2 - All twelve cars by default
+
+- Enable all eight extra CGP cars for fresh single-player settings, alongside
+  the original four and their existing default rebalances.
+- Preserve saved vehicle choices. On an existing profile, enable **CGP vehicles**
+  in Mods to use all twelve cars. Local and online VS keep their twelve-car roster.
+
+## 2.0.1 - Import your own soundtrack
+
+- Import stock and expanded F-Zero / BS Deluxe MSU-1 music ZIPs, extracted
+  folders or existing `.msu` selections without renaming recordings or patching
+  a ROM. Review Standard or CGP numbering before installation.
+- Select installed soundtracks by name in Audio. Preserve explicit music and
+  menu/event settings, fall back to SNES music for missing recordings, and keep
+  original-course music available with Track Pack Loader off.
+- Accept custom-format music packs with explicit mappings for original and/or
+  custom courses. Preserve PCM samples and loop points, protect included packs,
+  and remove imported content without changing downloads, saves or records.
+- Explain supported stock/custom music formats in the importer, README and
+  player/pack guides.
+
+## 2.0.0 - Astra Velocity, now on Linux
+
+- Release 0.20.0-rc.3 as 2.0.0. The Windows downloads are unchanged.
+- Add Linux x86_64 downloads: an AppImage plus the same bundled courses,
+  soundtracks and documents as the Windows ZIP, in one .tar.gz per edition.
+- Import custom content (ROM hacks, IPS/BPS patches, FZEdit projects) on
+  Linux and macOS, not only Windows.
+- Add build scripts for every platform: tools/build-windows.ps1,
+  tools/build-linux.sh and tools/build-macos.sh, sharing tools/build_release.py.
+
+## 0.20.0 - Astra Velocity (prerelease)
+
+- Bundle Worthy / MF9_05's Astra Velocity P1: twenty courses in Eclipse,
+  Oblivion, Vector and Apex, with authored artwork, order and SNES music.
+- Refresh the bundled course collection: four packs, 85 imported courses and
+  17 imported cups, alongside the original 15 courses.
+- Preserve Illusion's fall-down collision and wall behavior with normal
+  gravity, separately from CGP Rainbow Road's increased gravity.
+- Include editable course ZIPs through the existing bundled-pack pipeline.
+- Include twenty course-matched Astra Velocity P3 recordings in the MSU edition,
+  preserving their original audio and loop points. Missing recordings use SNES music.
+
+## 0.19.1 - Records and ghosts across cars
+
+- Show the fastest times from all enabled cars by default, with each row's
+  car portrait. Use X/Y on the Records overview to filter by car.
+- Race another car's saved Practice ghost. Automatic prefers the current
+  car's recording; L/R on the Practice league screen selects a specific car.
+- Preserve each car's own ghost while another recording is selected,
+  including across current-build save states. Saving a new ghost still
+  replaces the current car's recording through the native Save Ghost dialog.
+
+## 0.19.0 - Multiplayer rear warnings and FPS pacing
+
+- Show the original orange CHECK warning in each multiplayer view when a
+  rival approaches from behind. Each local or online racer gets their own
+  warning, which clears as the rival draws alongside.
+- Honor an explicit presentation FPS target without also blocking on the
+  display limiter. Automatic mode continues to follow the display.
+- Include the 0.18.2 fullscreen scheduling and repeated-course import fixes,
+  with adaptive Fit and existing player settings preserved.
+
+## 0.18.2 - Fullscreen pacing and repeated-course imports
+
+- Advance presentation scheduling before GPU swaps can block, preventing an
+  extra refresh from being skipped. Initialize the renderer before entering
+  saved fullscreen mode and resynchronize pacing after Alt+Enter.
+- Recognize the verified optional FZEdit MSU add-on separately from a ZIP's
+  game patch. Unknown or changed patches still require explicit selection.
+- Preserve repeated GP course references as independent race entries, with
+  their original resources, palette cycles, SPC themes and MSU track numbers.
+  F-Zero Gaiden converts as 30 race entries using 24 distinct resources, with
+  all eight supplied PCM recordings mapped. Donor code, vehicles and global
+  gameplay changes remain excluded; course labels use the existing review form.
+- Retain adaptive Fit defaults and all explicit saved display/mod choices.
 
 ## 0.18.1 - HD compatibility and original CGP horizon shading
 

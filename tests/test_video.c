@@ -13,16 +13,17 @@
 
 static void viewport_tests(void) {
   FzeroVideoSettings settings;
-  FzeroVideoDefaults(&settings); /* Fit, Auto rate, CGP rebalances, local VS and Legend. */
+  FzeroVideoDefaults(&settings); /* Fit, Auto rate, CGP cars/rebalances, local VS and Legend. */
   CHECK(settings.enhanced && settings.aspect == FZERO_ASPECT_FIT && settings.fps == 0 &&
         settings.fps_enabled && !settings.bs_deluxe);
-  CHECK(settings.local_two_player && settings.gameplay.stock_rebalance==15);
+  CHECK(settings.local_two_player && settings.gameplay.vehicle_packs==7 && settings.gameplay.stock_rebalance==15);
   CHECK(settings.hd_mode7 && settings.hd_scale == 4 && !settings.diagnostics);
   CHECK(settings.crash_replay);
+  CHECK(!settings.fps_readout);
   CHECK(settings.gameplay.enabled == FZERO_RULE_DEFAULT_MASK);
   FzeroVideoStock(&settings);
   CHECK(!settings.enhanced && settings.aspect == FZERO_ASPECT_STOCK && !settings.fps_enabled && !settings.bs_deluxe);
-  CHECK(!settings.local_two_player && !settings.gameplay.stock_rebalance);
+  CHECK(!settings.local_two_player && !settings.gameplay.vehicle_packs && !settings.gameplay.stock_rebalance);
   FzeroViewport v = FzeroCalculateViewport(&settings, 5120, 1440);
   CHECK(!v.enhanced && v.width == 256 && v.extra == 0);
   settings.enhanced = true;
@@ -66,7 +67,7 @@ static void clock_tests(void) {
       if (FzeroClockSimulationDue(&c, now)) FzeroClockSimulationDone(&c);
       if (FzeroClockPresentationDue(&c, now)) {
         CHECK(FzeroClockAlpha(&c, now) >= 0 && FzeroClockAlpha(&c, now) <= 1);
-        FzeroClockPresentationDone(&c, now);
+        FzeroClockPresentationBegin(&c, now);
       }
     }
     CHECK(c.simulation_frames == expected_frames);
@@ -77,7 +78,7 @@ static void clock_tests(void) {
   FzeroClockReset(&c, 10, 240);
   FzeroClockSimulationDone(&c);
   double simulation_deadline = c.next_simulation;
-  FzeroClockPresentationDone(&c, 10.05);
+  FzeroClockPresentationBegin(&c, 10.05);
   CHECK(c.missed_presentations >= 11);
   CHECK(c.next_presentation > 10.05);
   CHECK(c.next_simulation == simulation_deadline);
@@ -93,6 +94,39 @@ static void clock_tests(void) {
   CHECK(FzeroPresentationHz(0, NAN) == 60);
   CHECK(FzeroPresentationHz(0, 0) == 60);
   CHECK(FzeroPresentationHz(144, 60) == 144);
+
+  FzeroVideoSettings sync;
+  FzeroVideoDefaults(&sync);
+  CHECK(FzeroPresentationSwapInterval(&sync) == 1); /* Auto */
+  for (unsigned i = 1; i < sizeof(rates) / sizeof(*rates); ++i) {
+    sync.fps = rates[i];
+    CHECK(FzeroPresentationSwapInterval(&sync) == 0);
+  }
+  sync.fps_enabled = false;
+  CHECK(FzeroPresentationSwapInterval(&sync) == 1);
+  sync.fps_enabled = true;
+  sync.fps = 12345; /* invalid settings follow Auto, just like Hz selection */
+  CHECK(FzeroPresentationSwapInterval(&sync) == 1);
+
+  /* A 60/120 Hz swap completing just after vblank must leave the following
+   * submission due. Advancing from completion instead skips every other
+   * refresh, as in the AMD fullscreen report, despite cheap menu rendering. */
+  const unsigned vsync_rates[] = {60, 120};
+  for (unsigned i = 0; i < sizeof(vsync_rates) / sizeof(*vsync_rates); ++i) {
+    FzeroClockReset(&c, 0, vsync_rates[i]);
+    double now = 0, period = 1.0 / vsync_rates[i];
+    while (now < 10) {
+      while (FzeroClockSimulationDue(&c, now)) FzeroClockSimulationDone(&c);
+      CHECK(FzeroClockPresentationDue(&c, now));
+      FzeroClockPresentationBegin(&c, now);
+      now += period; /* GPU/driver blocks for one refresh. */
+      CHECK(FzeroClockPresentationDue(&c, now + 0.0001));
+    }
+    CHECK(llabs((long long)c.presentations - 10LL * vsync_rates[i]) <= 1);
+    CHECK(c.missed_presentations == 0);
+    CHECK(llabs((long long)c.simulation_frames -
+                (long long)ceil((now - period) * FZERO_SIMULATION_HZ)) <= 1);
+  }
 }
 
 static void config_tests(void) {
@@ -160,7 +194,7 @@ static void config_tests(void) {
     CHECK(FzeroVideoSave(&b,"test-video.ini") && FzeroVideoLoad(&a,"test-video.ini"));
     CHECK(a.bs_deluxe && !a.gameplay.vehicle_packs && !a.gameplay.stock_rebalance);
     f=fopen("test-video.ini","w");CHECK(f);fputs("BSVehicles=0\nCGPRules=7\n",f);fclose(f);
-    CHECK(FzeroVideoLoad(&a,"test-video.ini") && !a.gameplay.enabled && !a.gameplay.vehicle_packs && a.gameplay.stock_rebalance==15);
+    CHECK(FzeroVideoLoad(&a,"test-video.ini") && !a.gameplay.enabled && a.gameplay.vehicle_packs==7 && a.gameplay.stock_rebalance==15);
   /* A former smoothing opt-in is discarded without shifting MSU or any
    * unrelated option. Saving also clears stale bits from caller settings. */
   CHECK(FZERO_RULE_MSU==17 && FZERO_RULE_CREDITS==18);
@@ -202,12 +236,18 @@ static void config_tests(void) {
   CHECK(!FzeroVideoLoad(&a,"test-video.ini"));
   /* Explicit opt-outs survive saving, reloading and unrelated missing keys. */
   f=fopen("test-video.ini","w");CHECK(f);
-  fputs("LocalTwoPlayer=0\nCGPStockRebalance=0\n",f);fclose(f);
-  CHECK(FzeroVideoLoad(&a,"test-video.ini") && !a.local_two_player && !a.gameplay.stock_rebalance);
+  fputs("LocalTwoPlayer=0\nCGPCars=0\nCGPStockRebalance=0\n",f);fclose(f);
+  CHECK(FzeroVideoLoad(&a,"test-video.ini") && !a.local_two_player && !a.gameplay.vehicle_packs && !a.gameplay.stock_rebalance);
   CHECK(FzeroVideoSave(&a,"test-video.ini") && FzeroVideoLoad(&a,"test-video.ini"));
-  CHECK(!a.local_two_player && !a.gameplay.stock_rebalance && !a.bs_deluxe);
+  CHECK(!a.local_two_player && !a.gameplay.vehicle_packs && !a.gameplay.stock_rebalance && !a.bs_deluxe);
   CHECK(b.gameplay.always_records); /* Missing key defaults on, including old configs. */
   CHECK(b.crash_replay); /* Old performance Diagnostics=0 never disables crash capture. */
+  /* The optional game-rate readout must preserve both recording and display choices. */
+  for(unsigned on=0;on<2;++on) {
+    b.fps_readout=on!=0;b.crash_replay=false;b.fps_enabled=true;b.fps=360;
+    CHECK(FzeroVideoSave(&b,"test-video.ini") && FzeroVideoLoad(&a,"test-video.ini"));
+    CHECK(a.fps_readout==(on!=0) && !a.crash_replay && a.fps_enabled && a.fps==360);
+  }
   b.crash_replay=false;
   CHECK(FzeroVideoSave(&b,"test-video.ini") && FzeroVideoLoad(&a,"test-video.ini") && !a.crash_replay);
   b.gameplay.always_records=false;

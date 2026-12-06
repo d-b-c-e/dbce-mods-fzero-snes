@@ -29,20 +29,18 @@ Use the plain version without a `fzero-55-preview` label.
 
 ## Current release
 
-**0.18.0** packages the accepted HD quality burndown: reconstructed perspective,
-exact nearest presentation, GPU cameras for every local player, separate
-2x/4x/8x detail and Off/2-sample smoothing, and a records return-fade fix.
-Fresh defaults are adaptive Fit, 4x detail, smoothing off and automatic FPS;
-explicit saved settings remain unchanged. Four-seat controls, the player-count
-dropdown and user-supplied finish fanfare remain available.
-
-Both editions retain course sources, credits and freshly generated prebuilt
-caches. Only the with-MSU edition includes approved CGP/Astra recordings;
-neither includes personal callout WAVs. Shared engine `fb8cf15d` and launcher
-`b13c876` are frozen to the accepted implementation. Release tracking:
-`beads-8wg.5.127`; quality qualification: `beads-8wg.5.126`.
+**2.0.2** enables all twelve CGP cars for fresh single-player settings, alongside
+existing default original-car rebalances. Saved vehicle choices remain intact;
+existing profiles can enable **Mods > CGP vehicles**. Local and online VS retain
+all twelve cars. The release keeps 2.0.1's soundtrack importer, bundled courses,
+adaptive Fit and 4x HD defaults, and both Windows/Linux music editions.
 
 ## Preparing a release
+
+The Astra Velocity preview's with-MSU edition includes twenty verified P3
+recordings alongside the CGP soundtrack. Import them with
+`tools/import_astra_velocity_music.py` and provide `--astra-velocity-music`
+when the retained source is outside `music/astra-velocity`.
 
 Tester bundles use the default `--profile player`: runtime resources, short
 launch instructions, credits and licenses only. Integrity manifests remain
@@ -72,7 +70,8 @@ directory. Changed/new projects still rebuild automatically.
 3. Build and perform checks appropriate to the actual changes, then commit.
 4. Package both music variants with `tools/make_release.py`, omitting
    `--label`, and passing the reviewed editable course set with
-   `--packs captures/reconstructed-projects-03/packs`. Keep its extraction
+   `--packs captures/astra-velocity-020/packs` (four bundled packs, 85 imported courses).
+   Regenerate this set with `tools/export_runtime_packs.py` when needed. Keep its extraction
    manifests for the pack parity check; do not package the installed cache.
    Its version checks require the cache, executable and `VERSION`
    to agree. A fix release produces filenames such as
