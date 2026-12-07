@@ -1827,7 +1827,7 @@ static uint32_t overlay_filter_guest_input(uint32_t inputs) {
 }
 
 static uint32_t overlay_nav_inputs(SDL_GameController *pad) {
-  return keyboard_input() | controller_input(pad);
+  return keyboard_input() | controller_input(pad) | FzeroWheelkitNav();
 }
 
 /* Pad gestures, for a player who never touches the keyboard. Select + R opens
@@ -2159,6 +2159,7 @@ static void rewind_loop(const FzeroPresenter *p, int *running,
                         SDL_GameController **pad) {
   uint32_t prev_pad = 0, held_dir = 0, held_since = 0, last_repeat = 0;
   unsigned pump = 0;
+  FzeroWheelkitNote("f-zero: the rewind filmstrip opened");
   fprintf(stderr, "[fzero-overlay] rewind filmstrip OPEN - guest frozen until "
                   "it closes (pad B, or Escape; Left/Right scrub, A or Enter "
                   "commits)\n");
@@ -2207,6 +2208,7 @@ static void rewind_loop(const FzeroPresenter *p, int *running,
   }
   fprintf(stderr, "[fzero-overlay] rewind filmstrip CLOSED after %u pumps - "
                   "guest resuming\n", pump);
+  FzeroWheelkitNote("f-zero: the rewind filmstrip closed");
   g_overlay_release_mask |= overlay_nav_inputs(*pad);
 }
 

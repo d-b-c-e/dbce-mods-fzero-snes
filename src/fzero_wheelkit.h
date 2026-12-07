@@ -17,6 +17,8 @@ const char *FzeroWheelkitCrtSoftShader(void);
 /* Once per simulated frame: player 1's input word with the wheel applied, and
  * the frame's telemetry and force from WRAM. */
 uint32_t FzeroWheelkitFrame(uint32_t input, const uint8_t *ram);
+/* The profile's Confirm, Back and menu directions as SNES pad bits, for the host's panels that freeze the game. */
+uint32_t FzeroWheelkitNav(void);
 /* After the guest step, with the final input it used. */
 void FzeroWheelkitAfterFrame(uint32_t input, const uint8_t *ram);
 void FzeroWheelkitResetForce(void);

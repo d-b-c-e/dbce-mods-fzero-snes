@@ -17,7 +17,7 @@
 /* This build's own version, by the wheelkit repository's scheme (docs/versioning.md
  * there); its games/f-zero/wheelkit-mod.json says the same. The program's own
  * version stays upstream's. */
-#define FZERO_WHEELKIT_VERSION "0.9.7-alpha"
+#define FZERO_WHEELKIT_VERSION "0.9.8-alpha"
 
 static struct {
 #define X(ret, name, args) ret (WK_CALL *name) args;
@@ -25,7 +25,7 @@ static struct {
 #undef X
 } wk;
 
-static bool s_on, s_panel, s_attached, s_driven;
+static bool s_on, s_panel, s_attached, s_driven, s_rewind_logged;
 static float s_sensitivity = 1.0f, s_dead_zone = FZERO_STEER_DEAD_ZONE;
 static FzeroSteer s_steer;
 static bool s_triples; /* three screens from the rig profile (at the end of this file) */
@@ -300,6 +300,21 @@ static void steering_report(const uint8_t *ram, float steer, uint32_t input) {
   frames = 0;
 }
 
+/* The profile's menu buttons for the host's own panels (the rewind filmstrip, the save-state browser), which freeze
+ * the game and read the pad and the keyboard: Confirm is A, Back is B, the menu directions the D-pad. */
+uint32_t FzeroWheelkitNav(void) {
+  if (!s_on) return 0;
+  wk_input in = {sizeof(in)};
+  if (!wk.wk_input_poll(&in) || (in.flags & WK_INPUT_PANEL) || !(in.flags & (WK_INPUT_PROFILE | WK_INPUT_INJECTED))) return 0;
+  static const struct { int action; uint32_t button; } kNav[] = {
+    {WK_ACTION_CONFIRM, 0x100u}, {WK_ACTION_BACK, 0x1u}, {WK_ACTION_NAV_UP, 0x10u}, {WK_ACTION_NAV_DOWN, 0x20u},
+    {WK_ACTION_NAV_LEFT, 0x40u}, {WK_ACTION_NAV_RIGHT, 0x80u}};
+  uint32_t nav = 0;
+  for (size_t i = 0; i < sizeof(kNav) / sizeof(kNav[0]); ++i)
+    if (in.held[kNav[i].action]) nav |= kNav[i].button;
+  return nav;
+}
+
 uint32_t FzeroWheelkitFrame(uint32_t input, const uint8_t *ram) {
   if (!s_on) return input;
   if (s_panel) panel_events();
@@ -316,6 +331,11 @@ uint32_t FzeroWheelkitFrame(uint32_t input, const uint8_t *ram) {
         {WK_ACTION_SHIFT_DOWN, 0x400u}, {WK_ACTION_SHIFT_UP, 0x800u}};
       for (size_t i = 0; i < sizeof(kButtons) / sizeof(kButtons[0]); ++i)
         if (in.held[kButtons[i].action]) input |= kButtons[i].button;
+      /* My rig's Rewind: the host's rewind gesture, Select + L, which opens the rewind filmstrip. */
+      if (wk.wk_input_action(WK_ACTION_REWIND, NULL)) {
+        input |= 0x4u | 0x400u;
+        if (!s_rewind_logged) s_rewind_logged = true, wk.wk_log("f-zero: Rewind (My rig) gives the rewind gesture (Select + L)");
+      }
       if (in.throttle > 0.5f) input |= 0x1u; /* B: accelerate */
       if (in.brake > 0.5f) input |= 0x2u;    /* Y: brake */
       /* A SNES pad has no steering axis: in a race the wheel's angle is the share of frames Left or Right is held
